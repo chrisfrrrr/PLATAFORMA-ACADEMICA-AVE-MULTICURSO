@@ -35,6 +35,7 @@ from modules.academic_metrics import (
 )
 from modules.ui_styles import apply_ave_styles, metric_card
 from modules.report_pdf import generate_executive_pdf, generate_pending_students_pdf
+from modules.report_excel import generate_executive_excel, generate_pending_students_excel
 
 st.set_page_config(page_title="Plataforma Académica AVE - Fase 5", page_icon="📊", layout="wide")
 apply_ave_styles()
@@ -100,8 +101,8 @@ menu = st.sidebar.radio(
         "6. Análisis Fase 5",
         "7. Guardar corte histórico",
         "8. Dashboard ejecutivo",
-        "9. Reporte PDF ejecutivo",
-        "10. Reporte de estudiantes pendientes",
+        "9. Reporte ejecutivo PDF y Excel",
+        "10. Reporte de estudiantes pendientes PDF y Excel",
         "11. Resumen de Fase 5",
     ],
 )
@@ -224,26 +225,19 @@ elif menu == "2. Catálogo de cursos":
 # 3. Selección automática de secciones
 # -------------------------------------------------------------------
 elif menu == "3. Selección automática de secciones":
-    st.header("3. Selección automática de secciones Canvas por curso académico")
+    st.header("3. Selección de cualquier curso o conjunto de secciones Canvas")
+    st.write(
+        "Puedes trabajar con un curso del catálogo de Supabase o seleccionar directamente cualquier curso disponible en Canvas. "
+        "La selección directa no modifica la estructura de tu base de datos."
+    )
 
-    catalog = [c for c in st.session_state.get("program_courses", DEFAULT_COURSE_CATALOG) if c.get("estado", "Activo") == "Activo"]
-    if not catalog:
-        st.warning("Primero configura el catálogo de cursos en el menú 2.")
-        st.stop()
+    selection_mode = st.radio(
+        "Modo de selección",
+        ["Curso registrado en el catálogo", "Cualquier curso de Canvas"],
+        horizontal=True,
+    )
 
-    course_options = {f'{c.get("nombre_curso")} ({c.get("nombre_corto")})': c for c in catalog}
-    selected_label = st.selectbox("Seleccione el curso académico a analizar", options=list(course_options.keys()))
-    selected_program = course_options[selected_label]
-    st.session_state["selected_program_course"] = selected_program
-    st.session_state["selected_program_course_id"] = selected_program.get("id")
-    st.session_state["course_consolidated_name"] = selected_program.get("nombre_curso")
-
-    periodo = st.text_input("Periodo/cohorte del análisis", value=selected_program.get("periodo_default") or st.session_state.get("selected_periodo", "2026-1"))
-    st.session_state["selected_periodo"] = periodo.strip() or "Sin periodo"
-
-    st.info(f"Patrones de búsqueda: {selected_program.get('patrones_busqueda')}")
-
-    if st.button("Cargar cursos/aulas desde Canvas"):
+    if st.button("Cargar/actualizar cursos desde Canvas"):
         ok, courses = get_canvas_courses()
         if ok:
             st.session_state["courses"] = courses
@@ -253,82 +247,121 @@ elif menu == "3. Selección automática de secciones":
             st.write(courses)
 
     courses = st.session_state.get("courses", [])
-    if courses:
-        matches = match_courses_by_patterns(courses, selected_program.get("patrones_busqueda", ""))
-        if periodo:
-            # No filtramos de forma estricta por periodo para no ocultar cursos si Canvas usa otro texto.
-            pass
-        match_rows = []
-        for c in matches:
+
+    if selection_mode == "Curso registrado en el catálogo":
+        catalog = [c for c in st.session_state.get("program_courses", DEFAULT_COURSE_CATALOG) if c.get("estado", "Activo") == "Activo"]
+        if not catalog:
+            st.warning("No hay cursos activos en el catálogo. Usa la opción 'Cualquier curso de Canvas'.")
+            st.stop()
+
+        course_options = {f'{c.get("nombre_curso")} ({c.get("nombre_corto")})': c for c in catalog}
+        selected_label = st.selectbox("Seleccione el curso académico a analizar", options=list(course_options.keys()))
+        selected_program = course_options[selected_label]
+        st.session_state["selected_program_course"] = selected_program
+        st.session_state["selected_program_course_id"] = selected_program.get("id")
+        st.session_state["course_consolidated_name"] = selected_program.get("nombre_curso")
+
+        periodo = st.text_input("Periodo/cohorte del análisis", value=selected_program.get("periodo_default") or st.session_state.get("selected_periodo", "2026-1"))
+        st.session_state["selected_periodo"] = periodo.strip() or "Sin periodo"
+        st.info(f"Patrones de búsqueda: {selected_program.get('patrones_busqueda')}")
+
+        if courses:
+            matches = match_courses_by_patterns(courses, selected_program.get("patrones_busqueda", ""))
+            match_rows = []
+            for c in matches:
+                name = c.get("name") or "Sin nombre"
+                match_rows.append({
+                    "canvas_course_id": c.get("id"),
+                    "nombre_aula_canvas": name,
+                    "course_code": c.get("course_code"),
+                    "seccion": parse_section_from_canvas_name(name),
+                    "periodo": infer_period_from_canvas_name(name, periodo),
+                    "total_estudiantes": c.get("total_students"),
+                    "estado": c.get("workflow_state"),
+                })
+            matches_df = pd.DataFrame(match_rows)
+            st.subheader("Aulas/secciones Canvas detectadas")
+            if matches_df.empty:
+                st.warning("No se encontraron aulas con los patrones configurados. Puedes cambiar al modo 'Cualquier curso de Canvas'.")
+            else:
+                st.dataframe(matches_df, use_container_width=True, height=300)
+                options = {f'{r["nombre_aula_canvas"]} | ID: {r["canvas_course_id"]}': r for _, r in matches_df.iterrows()}
+                selected = st.multiselect(
+                    "Seleccione las aulas/secciones que se unificarán para este curso",
+                    options=list(options.keys()),
+                    default=list(options.keys()),
+                )
+                selected_meta = [dict(options[x]) for x in selected]
+                st.session_state["selected_course_labels"] = selected
+                st.session_state["selected_course_ids"] = [int(m["canvas_course_id"]) for m in selected_meta]
+                st.session_state["selected_aulas_metadata"] = selected_meta
+                if selected_meta:
+                    st.success(f"Se seleccionaron {len(selected_meta)} aula(s)/sección(es).")
+                    if st.button("Guardar relación curso-secciones en Supabase"):
+                        cid = selected_program.get("id")
+                        if not cid:
+                            st.warning("Primero carga el catálogo desde Supabase para obtener el ID del curso.")
+                        else:
+                            ok, result = upsert_canvas_classrooms(int(cid), selected_meta)
+                            if ok:
+                                st.success("Relación curso-secciones guardada en Supabase.")
+                            else:
+                                st.error("No se pudo guardar la relación en Supabase.")
+                                st.write(result)
+    else:
+        if not courses:
+            st.info("Carga los cursos desde Canvas con el botón superior para ver todas las opciones disponibles.")
+            st.stop()
+
+        periodo = st.text_input("Periodo/cohorte del análisis", value=st.session_state.get("selected_periodo", "2026-1"), key="periodo_cualquier_curso")
+        st.session_state["selected_periodo"] = periodo.strip() or "Sin periodo"
+        filtro = st.text_input("Buscar curso por nombre o código", value="", key="filtro_cualquier_curso")
+
+        all_rows = []
+        for c in courses:
             name = c.get("name") or "Sin nombre"
-            sec = parse_section_from_canvas_name(name)
-            per = infer_period_from_canvas_name(name, periodo)
-            match_rows.append({
+            code = c.get("course_code") or ""
+            if filtro and filtro.lower() not in f"{name} {code}".lower():
+                continue
+            all_rows.append({
                 "canvas_course_id": c.get("id"),
                 "nombre_aula_canvas": name,
-                "course_code": c.get("course_code"),
-                "seccion": sec,
-                "periodo": per,
+                "course_code": code,
+                "seccion": parse_section_from_canvas_name(name),
+                "periodo": infer_period_from_canvas_name(name, periodo),
                 "total_estudiantes": c.get("total_students"),
                 "estado": c.get("workflow_state"),
             })
-        matches_df = pd.DataFrame(match_rows)
-        st.subheader("Aulas/secciones Canvas detectadas")
-        if matches_df.empty:
-            st.warning("No se encontraron aulas con los patrones configurados. Puedes ajustar el catálogo o usar selección manual.")
-        else:
-            st.dataframe(matches_df, use_container_width=True, height=300)
-            options = {f'{r["nombre_aula_canvas"]} | ID: {r["canvas_course_id"]}': r for _, r in matches_df.iterrows()}
-            default_options = list(options.keys())
-            selected = st.multiselect(
-                "Seleccione las aulas/secciones que se unificarán para este curso",
-                options=list(options.keys()),
-                default=default_options,
-            )
-            selected_meta = [dict(options[s]) for s in selected]
+        all_df = pd.DataFrame(all_rows)
+        st.dataframe(all_df, use_container_width=True, height=320)
+        options = {f'{r["nombre_aula_canvas"]} | {r["course_code"]} | ID: {r["canvas_course_id"]}': r for _, r in all_df.iterrows()}
+        selected = st.multiselect("Seleccione uno o varios cursos/aulas Canvas", options=list(options.keys()), key="all_canvas_courses_selection")
+
+        default_name = ""
+        if selected:
+            default_name = str(options[selected[0]]["nombre_aula_canvas"])
+        consolidated_name = st.text_input(
+            "Nombre consolidado para reportes",
+            value=default_name,
+            help="Puedes conservar el nombre del curso o escribir un nombre común cuando selecciones varias secciones.",
+        )
+
+        if selected:
+            selected_meta = [dict(options[x]) for x in selected]
+            st.session_state["selected_program_course"] = {
+                "nombre_curso": consolidated_name or default_name or "Curso Canvas",
+                "nombre_corto": "CANVAS",
+                "patrones_busqueda": "",
+                "periodo_default": periodo,
+                "estado": "Activo",
+            }
+            st.session_state["selected_program_course_id"] = None
+            st.session_state["course_consolidated_name"] = consolidated_name or default_name or "Curso Canvas"
             st.session_state["selected_course_labels"] = selected
             st.session_state["selected_course_ids"] = [int(m["canvas_course_id"]) for m in selected_meta]
             st.session_state["selected_aulas_metadata"] = selected_meta
-            if selected_meta:
-                st.success(f"Se seleccionaron {len(selected_meta)} aula(s)/sección(es) para {selected_program.get('nombre_curso')}.")
-                st.dataframe(pd.DataFrame(selected_meta), use_container_width=True)
-                if st.button("Guardar relación curso-secciones en Supabase"):
-                    cid = selected_program.get("id")
-                    if not cid:
-                        st.warning("Este curso viene del catálogo local. Primero sincroniza/carga el catálogo desde Supabase para obtener su ID.")
-                    else:
-                        ok, result = upsert_canvas_classrooms(int(cid), selected_meta)
-                        if ok:
-                            st.success("Relación curso-secciones guardada en Supabase.")
-                        else:
-                            st.error("No se pudo guardar la relación en Supabase.")
-                            st.write(result)
-
-        with st.expander("Selección manual si Canvas no coincide con los patrones"):
-            courses_df = pd.DataFrame([{"id": c.get("id"), "nombre": c.get("name"), "codigo": c.get("course_code"), "estado": c.get("workflow_state"), "total_estudiantes": c.get("total_students")} for c in courses if c.get("name")])
-            filtro = st.text_input("Filtrar manualmente cursos por nombre", value="")
-            view_df = courses_df[courses_df["nombre"].str.contains(filtro, case=False, na=False)] if filtro else courses_df.head(50)
-            st.dataframe(view_df, use_container_width=True, height=260)
-            manual_options = {f'{r["nombre"]} | ID: {r["id"]}': r for _, r in view_df.iterrows()}
-            manual_selected = st.multiselect("Seleccionar manualmente", options=list(manual_options.keys()), key="manual_selection_fase5")
-            if st.button("Usar selección manual") and manual_selected:
-                selected_meta = []
-                for s in manual_selected:
-                    r = manual_options[s]
-                    name = r["nombre"]
-                    selected_meta.append({
-                        "canvas_course_id": int(r["id"]),
-                        "nombre_aula_canvas": name,
-                        "course_code": r.get("codigo"),
-                        "seccion": parse_section_from_canvas_name(name),
-                        "periodo": infer_period_from_canvas_name(name, periodo),
-                        "total_estudiantes": r.get("total_estudiantes"),
-                        "estado": r.get("estado"),
-                    })
-                st.session_state["selected_course_labels"] = manual_selected
-                st.session_state["selected_course_ids"] = [m["canvas_course_id"] for m in selected_meta]
-                st.session_state["selected_aulas_metadata"] = selected_meta
-                st.success("Selección manual aplicada.")
+            st.success(f"Selección aplicada: {len(selected_meta)} curso(s)/aula(s) Canvas.")
+            st.caption("Esta modalidad utiliza la misma base y permite guardar cortes con curso_programa_id vacío, sin alterar el esquema de Supabase.")
 
 # -------------------------------------------------------------------
 # 4. Diagnóstico Canvas
@@ -558,8 +591,8 @@ elif menu == "8. Dashboard ejecutivo":
 # -------------------------------------------------------------------
 # 9. Reporte PDF ejecutivo
 # -------------------------------------------------------------------
-elif menu == "9. Reporte PDF ejecutivo":
-    st.header("9. Reporte PDF ejecutivo")
+elif menu == "9. Reporte ejecutivo PDF y Excel":
+    st.header("9. Reporte ejecutivo PDF y Excel")
     df = st.session_state.get("student_metrics_df", pd.DataFrame())
     if df.empty or "nivel_riesgo" not in df.columns:
         st.warning("Primero calcula el análisis Fase 5 en el menú 6.")
@@ -585,31 +618,54 @@ elif menu == "9. Reporte PDF ejecutivo":
             st.success(f"Se incluirá tendencia con el reporte anterior: {prev.get('nombre_reporte')}")
         else:
             st.info("No se encontró reporte anterior para este curso/periodo.")
-    if st.button("Generar PDF ejecutivo avanzado"):
-        pdf_bytes = generate_executive_pdf(
-            df=df,
-            summary=summary,
-            course_name=f"{course_name} | {periodo}",
-            report_name=nombre_reporte_pdf,
-            fecha_inicio_analisis=str(fecha_inicio_pdf),
-            fecha_fin_analisis=str(fecha_fin_pdf),
-            fecha_corte=params.get("fecha_corte", str(fecha_fin_pdf)),
-            usuario_generador=usuario_generador_pdf,
-            aulas_canvas=st.session_state.get("selected_aulas_metadata", []),
-            logo_path="assets/logo_ave.jpg",
-            previous_report=previous_report_pdf,
-        )
-        st.session_state["last_pdf_bytes"] = pdf_bytes
-        st.success("PDF ejecutivo avanzado generado correctamente.")
-    if st.session_state.get("last_pdf_bytes"):
-        safe_name = (nombre_reporte_pdf or "reporte_ejecutivo_ave").replace(" ", "_").replace("/", "-")
-        st.download_button("Descargar reporte ejecutivo PDF", data=st.session_state["last_pdf_bytes"], file_name=f"{safe_name}.pdf", mime="application/pdf")
+    col_pdf, col_excel = st.columns(2)
+    with col_pdf:
+        if st.button("Generar PDF ejecutivo avanzado"):
+            pdf_bytes = generate_executive_pdf(
+                df=df,
+                summary=summary,
+                course_name=f"{course_name} | {periodo}",
+                report_name=nombre_reporte_pdf,
+                fecha_inicio_analisis=str(fecha_inicio_pdf),
+                fecha_fin_analisis=str(fecha_fin_pdf),
+                fecha_corte=params.get("fecha_corte", str(fecha_fin_pdf)),
+                usuario_generador=usuario_generador_pdf,
+                aulas_canvas=st.session_state.get("selected_aulas_metadata", []),
+                logo_path="assets/logo_ave.jpg",
+                previous_report=previous_report_pdf,
+            )
+            st.session_state["last_pdf_bytes"] = pdf_bytes
+            st.success("PDF ejecutivo avanzado generado correctamente.")
+    with col_excel:
+        if st.button("Generar Excel ejecutivo"):
+            excel_bytes = generate_executive_excel(
+                df=df,
+                summary=summary,
+                course_name=f"{course_name} | {periodo}",
+                report_name=nombre_reporte_pdf,
+                fecha_inicio_analisis=str(fecha_inicio_pdf),
+                fecha_fin_analisis=str(fecha_fin_pdf),
+                fecha_corte=params.get("fecha_corte", str(fecha_fin_pdf)),
+                usuario_generador=usuario_generador_pdf,
+                aulas_canvas=st.session_state.get("selected_aulas_metadata", []),
+                previous_report=previous_report_pdf,
+            )
+            st.session_state["last_executive_excel_bytes"] = excel_bytes
+            st.success("Excel ejecutivo generado correctamente.")
+    safe_name = (nombre_reporte_pdf or "reporte_ejecutivo_ave").replace(" ", "_").replace("/", "-")
+    d1, d2 = st.columns(2)
+    with d1:
+        if st.session_state.get("last_pdf_bytes"):
+            st.download_button("Descargar reporte ejecutivo PDF", data=st.session_state["last_pdf_bytes"], file_name=f"{safe_name}.pdf", mime="application/pdf")
+    with d2:
+        if st.session_state.get("last_executive_excel_bytes"):
+            st.download_button("Descargar reporte ejecutivo Excel", data=st.session_state["last_executive_excel_bytes"], file_name=f"{safe_name}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 # -------------------------------------------------------------------
 # 10. Reporte de pendientes
 # -------------------------------------------------------------------
-elif menu == "10. Reporte de estudiantes pendientes":
-    st.header("10. Reporte de estudiantes pendientes y sin ingreso")
+elif menu == "10. Reporte de estudiantes pendientes PDF y Excel":
+    st.header("10. Reporte de estudiantes pendientes y sin ingreso - PDF y Excel")
     df = st.session_state.get("student_metrics_df", pd.DataFrame())
     if df.empty or "nivel_riesgo" not in df.columns:
         st.warning("Primero calcula el análisis Fase 5 en el menú 6.")
@@ -637,24 +693,46 @@ elif menu == "10. Reporte de estudiantes pendientes":
     st.metric("Estudiantes incluidos", len(preview))
     cols = ["nombre", "correo", "curso_aula", "estado_base", "avance_real_pct", "avance_esperado_pct", "brecha_pct", "actividades_pendientes", "ultima_actividad", "causa_principal_riesgo", "recomendacion"]
     st.dataframe(preview[[c for c in cols if c in preview.columns]].head(100), use_container_width=True, height=340)
-    if st.button("Generar PDF de estudiantes pendientes"):
-        pdf_bytes = generate_pending_students_pdf(
-            df=df,
-            summary=summary,
-            course_name=f"{course_name} | {periodo}",
-            report_name=nombre_reporte_pend,
-            fecha_inicio_analisis=str(fecha_inicio_pend),
-            fecha_fin_analisis=str(fecha_fin_pend),
-            fecha_corte=params.get("fecha_corte", str(fecha_fin_pend)),
-            usuario_generador=usuario_generador_pend,
-            aulas_canvas=st.session_state.get("selected_aulas_metadata", []),
-            logo_path="assets/logo_ave.jpg",
-        )
-        st.session_state["last_pending_pdf_bytes"] = pdf_bytes
-        st.success("PDF de estudiantes pendientes generado correctamente.")
-    if st.session_state.get("last_pending_pdf_bytes"):
-        safe_name = (nombre_reporte_pend or "reporte_estudiantes_pendientes_ave").replace(" ", "_").replace("/", "-")
-        st.download_button("Descargar reporte de estudiantes pendientes PDF", data=st.session_state["last_pending_pdf_bytes"], file_name=f"{safe_name}.pdf", mime="application/pdf")
+    col_pdf, col_excel = st.columns(2)
+    with col_pdf:
+        if st.button("Generar PDF de estudiantes pendientes"):
+            pdf_bytes = generate_pending_students_pdf(
+                df=df,
+                summary=summary,
+                course_name=f"{course_name} | {periodo}",
+                report_name=nombre_reporte_pend,
+                fecha_inicio_analisis=str(fecha_inicio_pend),
+                fecha_fin_analisis=str(fecha_fin_pend),
+                fecha_corte=params.get("fecha_corte", str(fecha_fin_pend)),
+                usuario_generador=usuario_generador_pend,
+                aulas_canvas=st.session_state.get("selected_aulas_metadata", []),
+                logo_path="assets/logo_ave.jpg",
+            )
+            st.session_state["last_pending_pdf_bytes"] = pdf_bytes
+            st.success("PDF de estudiantes pendientes generado correctamente.")
+    with col_excel:
+        if st.button("Generar Excel de estudiantes pendientes"):
+            excel_bytes = generate_pending_students_excel(
+                df=df,
+                summary=summary,
+                course_name=f"{course_name} | {periodo}",
+                report_name=nombre_reporte_pend,
+                fecha_inicio_analisis=str(fecha_inicio_pend),
+                fecha_fin_analisis=str(fecha_fin_pend),
+                fecha_corte=params.get("fecha_corte", str(fecha_fin_pend)),
+                usuario_generador=usuario_generador_pend,
+                aulas_canvas=st.session_state.get("selected_aulas_metadata", []),
+            )
+            st.session_state["last_pending_excel_bytes"] = excel_bytes
+            st.success("Excel de estudiantes pendientes generado correctamente.")
+    safe_name = (nombre_reporte_pend or "reporte_estudiantes_pendientes_ave").replace(" ", "_").replace("/", "-")
+    d1, d2 = st.columns(2)
+    with d1:
+        if st.session_state.get("last_pending_pdf_bytes"):
+            st.download_button("Descargar reporte de estudiantes pendientes PDF", data=st.session_state["last_pending_pdf_bytes"], file_name=f"{safe_name}.pdf", mime="application/pdf")
+    with d2:
+        if st.session_state.get("last_pending_excel_bytes"):
+            st.download_button("Descargar reporte de estudiantes pendientes Excel", data=st.session_state["last_pending_excel_bytes"], file_name=f"{safe_name}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 # -------------------------------------------------------------------
 # 11. Resumen
@@ -669,6 +747,8 @@ elif menu == "11. Resumen de Fase 5":
         {"Elemento": "Guardado histórico sin sobreescritura", "Estado": "Implementado"},
         {"Elemento": "Comparación con reporte anterior del mismo curso/periodo", "Estado": "Implementado"},
         {"Elemento": "PDF ejecutivo y reporte operativo de pendientes", "Estado": "Conservado"},
+        {"Elemento": "Exportación Excel ejecutiva y de estudiantes pendientes", "Estado": "Implementado"},
+        {"Elemento": "Selección directa de cualquier curso disponible en Canvas", "Estado": "Implementado"},
     ])
     st.dataframe(checklist, use_container_width=True)
     st.info("Para una base nueva, ejecuta `database/schema_fase5.sql` en Supabase antes de guardar cortes históricos.")

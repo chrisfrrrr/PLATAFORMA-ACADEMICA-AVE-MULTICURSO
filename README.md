@@ -62,3 +62,10 @@ streamlit run app.py
 ## Nota importante
 
 No se recomienda crear tres bases de datos separadas. Esta versión utiliza una sola base centralizada, pero cada registro queda asociado a su curso, periodo, aula Canvas y corte histórico. Esto permite comparar cursos más adelante sin mezclar ni sobrescribir estudiantes.
+
+## Actualización: cursos ilimitados y exportación Excel
+
+- En **Selección automática de secciones** ahora puede elegirse **Cualquier curso de Canvas**, buscarlo por nombre o código y consolidar una o varias aulas/secciones sin cambiar el esquema de Supabase.
+- El reporte ejecutivo puede descargarse en **PDF y Excel**.
+- El reporte de estudiantes pendientes puede descargarse en **PDF y Excel**.
+- La exportación Excel requiere `xlsxwriter`, incluido en `requirements.txt`.
